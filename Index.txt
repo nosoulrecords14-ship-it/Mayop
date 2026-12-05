@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>Morn Music</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Archivo+Black&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/opentype.js@1.3.4/dist/opentype.min.js"></script>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      outline: 0;
+    }
+
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      height: 100dvh;
+      overflow: hidden;
+      background-color: #000000;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+
+    #intro-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      z-index: 10;
+      background: #000000;
+      transition: opacity 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    #intro-canvas.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    #app-frame {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: none;
+      display: block;
+      z-index: 1;
+      opacity: 0;
+      background: #000000;
+      transition: opacity 0.9s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    #app-frame.visible {
+      opacity: 1;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="intro-canvas"></canvas>
+  <iframe
+    id="app-frame"
+    src="https://astounding-palmier-6fb9c4.netlify.app/"
+    frameborder="0"
+    allow="autoplay; fullscreen; clipboard-write; encrypted-media"
+    allowfullscreen
+  ></iframe>
+
+  <script>
+    (function () {
+      const canvas = document.getElementById('intro-canvas');
+      const ctx = canvas.getContext('2d', { alpha: false });
+      const appFrame = document.getElementById('app-frame');
+
+      const BRAND_COLOR = '#7B3FF2';
+      const BG_COLOR = '#000000';
+      const TOTAL_DURATION = 5.4; // Длительность заставки в секундах
+
+      let width = 0;
+      let height = 0;
+      let dpr = 1;
+
+      let loadedFont = null;
+      let mornPaths = [];
+      let musicPaths = [];
+
+      let startTime = null;
+      let lastFrameTime = null;
+      let finished = false;
+
+      // Текущие сглаженные параметры анимации
+      let curScale = 1.45;
+      let curPinch = 0.0;
+      let curAlpha = 0.0;
+      let curOffsetY = 24;
+
+      function damp(current, target, lambda, dt) {
+        return current + (target - current) * (1 - Math.exp(-lambda * dt));
+      }
+
+      function easeInOutSine(t) {
+        return -(Math.cos(Math.PI * t) - 1) / 2;
+      }
+
+      function easeInOutCubic(t) {
+        return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      }
+
+      function handleResize() {
+        dpr = Math.min(window.devicePixelRatio || 1, 3);
+        width = window.innerWidth;
+        height = window.innerHeight;
+        canvas.width = Math.floor(width * dpr);
+        canvas.height = Math.floor(height * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      // Извлечение векторных контуров из шрифта OpenType
+      function extractContours(font, text, fontSize) {
+        const path = font.getPath(text, 0, 0, fontSize);
+        const contours = [];
+        let current = [];
+
+        for (const cmd of path.commands) {
+          if (cmd.type === 'M') {
+            if (current.length) contours.push(current);
+            current = [{ type: 'M', x: cmd.x, y: cmd.y }];
+          } else if (cmd.type === 'L') {
+            current.push({ type: 'L', x: cmd.x, y: cmd.y });
+          } else if (cmd.type === 'Q') {
+            current.push({ type: 'Q', x1: cmd.x1, y1: cmd.y1, x: cmd.x, y: cmd.y });
+          } else if (cmd.type === 'C') {
+            current.push({
+              type: 'C',
+              x1: cmd.x1, y1: cmd.y1,
+              x2: cmd.x2, y2: cmd.y2,
+              x: cmd.x, y: cmd.y
+            });
+          } else if (cmd.type === 'Z') {
+            current.push({ type: 'Z' });
+            contours.push(current);
+            current = [];
+          }
+        }
+        if (current.length) contours.push(current);
+
+        // Вычисляем границы (bounding box)
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const c of contours) {
+          for (const p of c) {
+            if (p.x !== undefined) {
+              if (p.x < minX) minX = p.x;
+              if (p.x > maxX) maxX = p.x;
+              if (p.y < minY) minY = p.y;
+              if (p.y > maxY) maxY = p.y;
+            }
+          }
+        }
+        return { contours, minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
+      }
+
+      // Нелинейная гиперболическая перспектива (сжатие к центру)
+      function warpPoint(nx, ny, pinch) {
+        const ax = Math.min(Math.abs(nx), 1.3);
+        const factor = 1 - pinch * 0.56 * Math.exp(-Math.pow(ax * 2.15, 2));
+        const xSpread = 1 + pinch * 0.14 * Math.pow(ax, 1.6);
+        return {
+          x: nx * xSpread,
+          y: ny * factor
+        };
+      }
+
+      function drawWarpedLogo(centerX, centerY, targetWidth, pinch, alpha) {
+        if (alpha <= 0.001) return;
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = BRAND_COLOR;
+
+        if (loadedFont && mornPaths.contours && musicPaths.contours) {
+          const totalRawW = Math.max(mornPaths.width, musicPaths.width);
+          const scale = targetWidth / totalRawW;
+          const lineGap = -mornPaths.height * 0.08;
+          const totalRawH = mornPaths.height + musicPaths.height + lineGap;
+
+          const halfW = (totalRawW * scale) * 0.5;
+          const halfH = (totalRawH * scale) * 0.5;
+
+          const renderWord = (wordData, offsetYRaw) => {
+            const wordOffsetX = (totalRawW - wordData.width) * 0.5 - wordData.minX;
+            const wordOffsetY = offsetYRaw - wordData.minY;
+
+            ctx.beginPath();
+            for (const contour of wordData.contours) {
+              for (const cmd of contour) {
+                if (cmd.type === 'Z') {
+                  ctx.closePath();
+                  continue;
+                }
+                const mapCoord = (rx, ry) => {
+                  const sx = (rx + wordOffsetX) * scale - halfW;
+                  const sy = (ry + wordOffsetY) * scale - halfH;
+                  const warped = warpPoint(sx / halfW, sy / halfH, pinch);
+                  return {
+                    x: centerX + warped.x * halfW,
+                    y: centerY + warped.y * halfH
+                  };
+                };
+
+                if (cmd.type === 'M') {
+                  const p = mapCoord(cmd.x, cmd.y);
+                  ctx.moveTo(p.x, p.y);
+                } else if (cmd.type === 'L') {
+                  const p = mapCoord(cmd.x, cmd.y);
+                  ctx.lineTo(p.x, p.y);
+                } else if (cmd.type === 'Q') {
+                  const p1 = mapCoord(cmd.x1, cmd.y1);
+                  const p = mapCoord(cmd.x, cmd.y);
+                  ctx.quadraticCurveTo(p1.x, p1.y, p.x, p.y);
+                } else if (cmd.type === 'C') {
+                  const p1 = mapCoord(cmd.x1, cmd.y1);
+                  const p2 = mapCoord(cmd.x2, cmd.y2);
+                  const p = mapCoord(cmd.x, cmd.y);
+                  ctx.bezierCurveTo(p1.x, p1.y, p2.x, p2.y, p.x, p.y);
+                }
+              }
+            }
+            ctx.fill();
+          };
+
+          renderWord(mornPaths, 0);
+          renderWord(musicPaths, mornPaths.height + lineGap);
+        } else {
+          // Фолбэк, пока загружается векторный шрифт
+          const fontSize = Math.round(targetWidth * 0.34);
+          ctx.font = `900 ${fontSize}px "Archivo Black", Impact, sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('Morn', centerX, centerY - fontSize * 0.42);
+          ctx.fillText('Music', centerX, centerY + fontSize * 0.42);
+        }
+
+        ctx.restore();
+      }
+
+      async function loadVectorFont() {
+        const fontUrls = [
+          'https://cdn.jsdelivr.net/fontsource/fonts/archivo-black@latest/latin-400-normal.woff',
+          'https://fonts.gstatic.com/s/archivoblack/v21/HTxqL289NzCGg4MzN6KJ7eW6CYyF_g.woff'
+        ];
+        for (const url of fontUrls) {
+          try {
+            const font = await opentype.load(url);
+            loadedFont = font;
+            mornPaths = extractContours(font, 'Morn', 220);
+            musicPaths = extractContours(font, 'Music', 220);
+            break;
+          } catch (e) {
+            // Пробуем следующий источник
+          }
+        }
+      }
+
+      function finishIntro() {
+        if (finished) return;
+        finished = true;
+        appFrame.classList.add('visible');
+        canvas.classList.add('hidden');
+        setTimeout(() => {
+          canvas.style.display = 'none';
+        }, 900);
+      }
+
+      function animate(now) {
+        if (finished) return;
+        if (!startTime) startTime = now;
+        if (!lastFrameTime) lastFrameTime = now;
+
+        const dt = Math.min((now - lastFrameTime) / 1000, 0.05);
+        lastFrameTime = now;
+        const elapsed = (now - startTime) / 1000;
+
+        let targetScale = 1.0;
+        let targetPinch = 1.0;
+        let targetAlpha = 1.0;
+        let targetOffsetY = 0;
+
+        if (elapsed < 1.35) {
+          // Фаза 1: Плавное проявление и приближение
+          const p = easeInOutSine(elapsed / 1.35);
+          targetScale = 1.32 - 0.24 * p;
+          targetPinch = 0.15 * p;
+          targetAlpha = p;
+          targetOffsetY = 18 * (1 - p);
+        } else if (elapsed < 2.85) {
+          // Фаза 2: Сжатие в фирменную перспективу
+          const p = easeInOutCubic((elapsed - 1.35) / 1.5);
+          targetScale = 1.08 - 0.08 * p;
+          targetPinch = 0.15 + 0.85 * p;
+          targetAlpha = 1.0;
+          targetOffsetY = 0;
+        } else if (elapsed < 4.1) {
+          // Фаза 3: Удержание и мягкое «дыхание»
+          const breath = Math.sin(((elapsed - 2.85) / 1.25) * Math.PI);
+          targetScale = 1.0 + 0.018 * breath;
+          targetPinch = 1.0 + 0.03 * breath;
+          targetAlpha = 1.0;
+          targetOffsetY = 0;
+        } else if (elapsed < TOTAL_DURATION) {
+          // Фаза 4: Плавное растворение
+          const p = easeInOutSine((elapsed - 4.1) / (TOTAL_DURATION - 4.1));
+          targetScale = 1.0 - 0.08 * p;
+          targetPinch = 1.0 + 0.12 * p;
+          targetAlpha = 1.0 - p;
+          targetOffsetY = -8 * p;
+        } else {
+          finishIntro();
+          return;
+        }
+
+        curScale = damp(curScale, targetScale, 8.5, dt);
+        curPinch = damp(curPinch, targetPinch, 7.5, dt);
+        curAlpha = damp(curAlpha, targetAlpha, 10.0, dt);
+        curOffsetY = damp(curOffsetY, targetOffsetY, 8.0, dt);
+
+        ctx.fillStyle = BG_COLOR;
+        ctx.fillRect(0, 0, width, height);
+
+        const baseLogoWidth = Math.min(width * 0.56, 460);
+        drawWarpedLogo(
+          width * 0.5,
+          height * 0.5 + curOffsetY,
+          baseLogoWidth * curScale,
+          curPinch,
+          curAlpha
+        );
+
+        requestAnimationFrame(animate);
+      }
+
+      window.addEventListener('resize', handleResize);
+      handleResize();
+      loadVectorFont();
+      requestAnimationFrame(animate);
+    })();
+  </script>
+</body>
+</html>
